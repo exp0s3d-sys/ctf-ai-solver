@@ -26,7 +26,7 @@ class TestRequirementsAndDockerfile(unittest.TestCase):
         self.assertFalse(hasattr(solver, "make_dockerfile"))
 
     def test_build_image_uses_repo_dockerfile(self):
-        with mock.patch.object(solver.subprocess, "run") as mrun:
+        with mock.patch("ctf_solver.sandbox.subprocess.run") as mrun:
             mrun.return_value = mock.Mock(returncode=0, stdout="1073741824")
             solver.build_image(full=True)
         first_cmd = mrun.call_args_list[0][0][0]
@@ -71,15 +71,15 @@ class TestFlags(unittest.TestCase):
 class TestGithubTokenIsolation(unittest.TestCase):
     def _make_box(self):
         flags = solver.Flags("flag{")
-        with mock.patch.object(solver.subprocess, "run") as mrun, \
-             mock.patch.object(solver.atexit, "register"):
+        with mock.patch("ctf_solver.sandbox.subprocess.run") as mrun, \
+             mock.patch("ctf_solver.sandbox.atexit.register"):
             mrun.return_value = mock.Mock(returncode=0, stdout="")
             return solver.Box(target=None, flags=flags, url="http://127.0.0.1:8080", fresh=False)
 
     def test_github_token_not_passed_by_default(self):
         box = self._make_box()
         with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_secret123"}, clear=False), \
-             mock.patch.object(solver, "PASS_GITHUB_TOKEN", False):
+             mock.patch("ctf_solver.config.PASS_GITHUB_TOKEN", False):
             args = box._args("c1", "echo hi", 30, False, "strict")
             self.assertFalse(any("ghp_secret123" in a for a in args))
             self.assertFalse(any(a.startswith("GITHUB_TOKEN=") for a in args))
@@ -87,7 +87,7 @@ class TestGithubTokenIsolation(unittest.TestCase):
     def test_github_token_passed_when_explicitly_enabled(self):
         box = self._make_box()
         with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_secret123"}, clear=False), \
-             mock.patch.object(solver, "PASS_GITHUB_TOKEN", True):
+             mock.patch("ctf_solver.config.PASS_GITHUB_TOKEN", True):
             args = box._args("c1", "echo hi", 30, False, "strict")
             self.assertIn("GITHUB_TOKEN=ghp_secret123", args)
 
