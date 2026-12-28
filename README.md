@@ -74,14 +74,14 @@ File arguments refer to files inside `shared_workspace/`. Only use web/pwn mode 
 
 ## Demo
 
-Record a quick terminal demo (for example with [VHS](https://github.com/charmbracelet/vhs) or [asciinema](https://asciinema.org/)) showing:
+![CTF AI Solver demo](docs/demo.svg)
+
+To record a full live solving session as a GIF (with [VHS](https://github.com/charmbracelet/vhs) or [asciinema](https://asciinema.org/)), run:
 
 ```text
 python ctf_solver_v2.py --check
 python ctf_solver_v2.py challenge.bin --flag "picoCTF{"
 ```
-
-and embed the resulting GIF at `docs/demo.gif`.
 
 ## Tests & offline benchmark
 
