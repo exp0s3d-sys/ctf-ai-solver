@@ -114,6 +114,7 @@ INSTALL_TIMEOUT = int(os.getenv("CTF_INSTALL_TIMEOUT", "180"))
 STUCK_LIMIT = int(os.getenv("CTF_STUCK_LIMIT", "10"))      # Stop automatically after N steps without a note or flag candidate.
 STATE_DIR = ROOT / "ctf_state"   # Resume unfinished challenges from their saved checkpoints.
 KEEP_VOLUMES = os.getenv("CTF_KEEP_VOLUMES", "0") == "1"
+PASS_GITHUB_TOKEN = os.getenv("CTF_PASS_GITHUB_TOKEN", "0") == "1"
 
 PROVIDERS = {
     "gemini": {
@@ -151,38 +152,6 @@ ENABLED = [p.strip() for p in os.getenv("CTF_PROVIDERS", "groq,cloudflare,openro
 WORKER_ORDER = os.getenv("CTF_WORKER_ORDER", "groq,cloudflare,openrouter,deepseek,openai").split(",")
 REVIEW_ORDER = os.getenv("CTF_REVIEW_ORDER", "groq,cloudflare,openrouter,deepseek,openai").split(",")
 DEAD: set[str] = set()   # providers that returned 401/403/404 are not retried
-
-DOCKER_CORE = "ca-certificates curl wget git file binutils sleuthkit tshark p7zip-full unzip xxd cpio radare2 python3 python3-pip procps jq"
-OPT_LITE = ("nmap nikto yara bulk-extractor binwalk foremost tcpflow gdb ltrace strace zip bzip2 xz-utils qemu-utils libimage-exiftool-perl "
-            "pngcheck steghide fcrackzip volatility3 sqlite3 tcpdump "
-            # Web pentest toolkit baked in from the start (lite included): without these the FIRST web challenge always
-            # has to stop and do a live INSTALL (slow, network-dependent) before any real testing can even begin.
-            "sqlmap whatweb gobuster ffuf dirb wfuzz hydra exploitdb hashpump")
-OPT_FULL = OPT_LITE + " wireshark-common fdisk ewf-tools imagemagick john wordlists aircrack-ng ripgrep ruby ruby-dev build-essential yara"
-PIP_LITE = "pycryptodome z3-solver scapy pillow numpy gmpy2 sympy"
-PIP_FULL = PIP_LITE + " pwntools capstone"
-
-
-def make_dockerfile(full: bool) -> str:
-    opt, pip = (OPT_FULL, PIP_FULL) if full else (OPT_LITE, PIP_LITE)
-    lines = [
-        "FROM kalilinux/kali-rolling",
-        "ENV DEBIAN_FRONTEND=noninteractive",
-        f"RUN apt-get update && apt-get install -y --no-install-recommends {DOCKER_CORE} \\",
-        f" && for p in {opt}; do apt-get install -y --no-install-recommends $p || echo \"skip $p\"; done \\",
-        " && apt-get clean && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man",
-        f"RUN pip3 install --no-cache-dir --break-system-packages {pip} || true",
-    ]
-    if full:
-        lines.append("RUN (gem install zsteg --no-document || true) && (gzip -dk /usr/share/wordlists/rockyou.txt.gz || true)")
-    lines += [
-        # Install volatility3 with apt when available, otherwise use pip.
-        'RUN (command -v vol >/dev/null 2>&1 || command -v volatility3 >/dev/null 2>&1 || pip3 install --no-cache-dir --break-system-packages volatility3) '
-        '&& (command -v vol >/dev/null 2>&1 || ln -s "$(command -v volatility3)" /usr/local/bin/vol) || true',
-        "WORKDIR /out",
-    ]
-    return "\n".join(lines) + "\n"
-
 
 # --------------------------------------------------------------------------- utils
 
@@ -243,36 +212,38 @@ class Flags:
             self.ere = r"(picoctf|flag|htb|thm|ctf|csaw|ductf)[a-z0-9_]{0,10}\{[^}]{4,150}\}"
         self.cands: dict[str, str] = {}
 
-    def _add(self, text: str, how: str, source: str):
+    def _add(self, text: str, how: str, source: str, cmd: str = ""):
         for rx in self.rx:
             for m in rx.finditer(text):
                 f = m.group(0)
+                if cmd and f in cmd:
+                    continue
                 if f not in self.cands:
                     self.cands[f] = f"{how} in {source}"
                     print(f"    [FLAG?] {f}   ({how} in: {source})")
 
-    def scan(self, text: str, source: str):
+    def scan(self, text: str, source: str, cmd: str = ""):
         if not text:
             return
-        self._add(text, "plain", source)
+        self._add(text, "plain", source, cmd=cmd)
         try:
-            self._add(codecs.decode(text, "rot13"), "rot13", source)
+            self._add(codecs.decode(text, "rot13"), "rot13", source, cmd=cmd)
         except Exception:
             pass
-        self._add(text[::-1], "reversed", source)
+        self._add(text[::-1], "reversed", source, cmd=cmd)
         toks = list(set(re.findall(r"[A-Za-z0-9+/]{20,4000}={0,2}", text)))[:300]
         for tok in toks:
             try:
                 dec = base64.b64decode(tok + "=" * (-len(tok) % 4)).decode("latin-1")
             except Exception:
                 continue
-            self._add(dec, "base64", source)
+            self._add(dec, "base64", source, cmd=cmd)
         for tok in list(set(re.findall(r"\b(?:[0-9a-fA-F]{2}){10,2000}\b", text)))[:200]:
             try:
                 dec = bytes.fromhex(tok).decode("latin-1")
             except Exception:
                 continue
-            self._add(dec, "hex", source)
+            self._add(dec, "hex", source, cmd=cmd)
 
     def known(self, claimed: str) -> bool:
         return any(c in claimed or claimed in c for c in self.cands)
@@ -524,7 +495,7 @@ class Box:
             env += ["-e", f"REMOTE={self.url}"]
             if self.host:
                 env += ["-e", f"HOST={self.host}", "-e", f"PORT={self.port}"]
-        if os.getenv("GITHUB_TOKEN"):
+        if PASS_GITHUB_TOKEN and os.getenv("GITHUB_TOKEN"):
             env += ["-e", f"GITHUB_TOKEN={os.getenv('GITHUB_TOKEN')}"]
         wrap = ["timeout", "-k", "5", str(timeout)]
         tail = ["bash", "-c", cmd]
@@ -556,7 +527,7 @@ class Box:
             args += ["-e", f"REMOTE={self.url}"]
             if self.host:
                 args += ["-e", f"HOST={self.host}", "-e", f"PORT={self.port}"]
-        if os.getenv("GITHUB_TOKEN"):
+        if PASS_GITHUB_TOKEN and os.getenv("GITHUB_TOKEN"):
             args += ["-e", f"GITHUB_TOKEN={os.getenv('GITHUB_TOKEN')}"]
         args += [self.image, "sleep", "infinity"]
         try:
@@ -722,7 +693,7 @@ class Box:
         text = out + (("\n" + err) if err else "")
         if rc == 124 and "[TIMEOUT" not in text:
             text += "\n[command timed out]"
-        self.flags.scan(text[:3_000_000], label or cmd[:60])
+        self.flags.scan(text[:3_000_000], label or cmd[:60], cmd=cmd)
         if not text.strip():
             text = f"[exit {rc}, no output]"
         return clip(text)
@@ -753,10 +724,14 @@ def image_exists() -> bool:
 
 
 def build_image(full: bool = False):
-    with tempfile.TemporaryDirectory() as d:
-        (Path(d) / "Dockerfile").write_text(make_dockerfile(full), encoding="utf-8")
-        print(f"[*] Building Docker image '{IMAGE}' ({'FULL' if full else 'LITE'}) ... this may take a while")
-        subprocess.run(["docker", "build", "-t", IMAGE, d], check=True)
+    dockerfile = ROOT / "Dockerfile"
+    if not dockerfile.is_file():
+        raise FileNotFoundError(f"Dockerfile not found at {dockerfile}")
+    print(f"[*] Building Docker image '{IMAGE}' ({'FULL' if full else 'LITE'}) from {dockerfile} ... this may take a while")
+    subprocess.run(
+        ["docker", "build", "--build-arg", f"FULL={'1' if full else '0'}", "-t", IMAGE, str(ROOT)],
+        check=True,
+    )
     subprocess.run(["docker", "image", "prune", "-f"], capture_output=True)
     subprocess.run(["docker", "builder", "prune", "-f"], capture_output=True)
     p = subprocess.run(["docker", "image", "inspect", "-f", "{{.Size}}", IMAGE], capture_output=True, text=True)
@@ -1003,7 +978,7 @@ def recon_web(box: Box):
     box.step("VERSION FINGERPRINT (generator tags, changelog/version files, JS libs)",
              'curl -s --max-time 10 "$T" 2>&1 | grep -ioE \'<meta[^>]*generator[^>]*>|wordpress [0-9.]+|wp-content|joomla! [0-9.]+|'
              r'drupal [0-9.]+|jquery[.-][0-9][0-9.]*|bootstrap[.-][0-9][0-9.]*|laravel|django|flask|express|apache/[0-9.]+|'
-             r'nginx/[0-9.]+|php/[0-9.]+\' | sort -u | head -30; '
+             r'nginx/[0-9.]+|php/[0-9.]+' "' | sort -u | head -30; "
              'for p in CHANGELOG.txt README.md version.txt VERSION .git/HEAD package.json composer.json; '
              'do out=$(curl -s --max-time 8 "$T/$p" 2>&1 | head -c 300); [ -n "$out" ] && echo "--- $p ---" && echo "$out"; done')
     box.step("WHATWEB (if installed)", need("whatweb", 'whatweb -a 3 "$T" 2>&1 | head -40'))
@@ -1431,7 +1406,7 @@ def solve(target: Path | None, prefix: str, desc: str, steps: int, forced_kind: 
         frm, task = resume.get("frm", "Harness"), resume.get("task", "Continue where the team left off.")
         # stuck ALWAYS resets to 0 on resume: resuming is an explicit "give it another chance", carrying over the exact
         # count that just caused an auto-stop would trip the same auto-stop again after a single unhelpful step.
-        stuck, last_huddle, start_step = 0, 0, resume.get("step", 0)
+        stuck, huddle_stuck, last_huddle, start_step = 0, 0, 0, resume.get("step", 0)
         fails, first_cand_step, found, solved = 0, None, "", False
         if not box.selftest():
             print("[!] Stopping: the sandbox is unavailable, so agents cannot run safely.")
@@ -1501,14 +1476,14 @@ def solve(target: Path | None, prefix: str, desc: str, steps: int, forced_kind: 
 
         executed: dict[str, int] = {}
         fails, first_cand_step, found, solved = 0, None, "", False
-        stuck, last_huddle, start_step = 0, 0, 0
+        stuck, huddle_stuck, last_huddle, start_step = 0, 0, 0, 0
 
     def checkpoint(cur_step: int):
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
             data = {
                 "version": 1, "target": name, "kind": kind, "mode": mode, "step": cur_step,
-                "stuck": stuck, "current": current, "frm": frm, "task": task,
+                "stuck": stuck, "huddle_stuck": huddle_stuck, "current": current, "frm": frm, "task": task,
                 "flags": flags.cands, "executed": executed, "turns": turns,
                 "notes": room.notes, "log": [[w, k, t] for w, k, t in room.log],
                 "evidence": evidence, "head": head,
@@ -1523,9 +1498,9 @@ def solve(target: Path | None, prefix: str, desc: str, steps: int, forced_kind: 
     step_iter = range(start_step + 1, start_step + steps + 1) if steps > 0 else itertools.count(start_step + 1)
     for step in step_iter:
         try:
-            if HUDDLE_EVERY and stuck >= HUDDLE_EVERY and step - last_huddle >= 4:
-                huddle(room, head, evidence, systems, f"team is stuck for {stuck} steps")
-                stuck, last_huddle = 0, step
+            if HUDDLE_EVERY and huddle_stuck >= HUDDLE_EVERY and step - last_huddle >= 4:
+                huddle(room, head, evidence, systems, f"team is stuck for {huddle_stuck} steps")
+                huddle_stuck, last_huddle = 0, step
             print(f"\n[*] Step {step}/{steps_label} | {LABEL[current]}  (task from {frm})")
             turns[current] += 1
             user = (f"{head}\nRECON EVIDENCE (summary):\n{clip(evidence, 5000)}\n\nTEAM NOTEBOOK:\n{room.notebook()}\n\n"
@@ -1615,7 +1590,12 @@ def solve(target: Path | None, prefix: str, desc: str, steps: int, forced_kind: 
                 task, frm = "Prove the flag with a command that prints it.", "Harness"
                 continue
             new = [c for c in flags.cands if c not in before]
-            stuck = 0 if (p["notes"] or new or p["install"] or did_install) else stuck + 1
+            if p["notes"] or new or p["install"] or did_install:
+                stuck = 0
+                huddle_stuck = 0
+            else:
+                stuck += 1
+                huddle_stuck += 1
             if STUCK_LIMIT and stuck >= STUCK_LIMIT:
                 print(f"\n[!] Auto-stop: {STUCK_LIMIT} steps without progress or a new note/candidate. Stopping to avoid wasting time.")
                 room.say("harness", f"Auto-stop after {STUCK_LIMIT} steps with no progress.")
